@@ -76,8 +76,9 @@ Visual Studio同梱のデバッガにコマンドライン版はないらしい�
 
 https://learn.microsoft.com/ja-jp/windows-hardware/drivers/debugger/cdb-command-line-options
 
-cdbコマンドでデバッグ実行し、例外が発生したらダンプを保存するスクリプトを作る。
-今回は例外の検知だけに使うので、細かくブレークポイントを配置するようなことはしない。
+cdbコマンドでデバッグ実行するスクリプトを作る。
+例外が発生したらスタックを出力してダンプを保存する。
+（今回は例外の検知だけに使うので、細かくブレークポイントを配置するようなことはしない。）
 ```bash:testplay.sh
 #!/bin/bash
 set -euo pipefail
@@ -87,15 +88,17 @@ EXE="$REPO_ROOT/Game/App/Game(debug).exe"
 PDB_DIR="$REPO_ROOT/Game/Intermediate/Game/Debug"
 LOG_DIR="$REPO_ROOT/logs"
 DUMP="$LOG_DIR/crash.dmp"
+MAX_FRAMES=50
 
 mkdir -p "$LOG_DIR"
 rm -f "$DUMP"
 
 CONFIG=$(mktemp)
 trap 'rm -f "$CONFIG"' EXIT
-ON_CRASH=".lastevent; .dump /ma /o $DUMP; q"
+ON_CRASH=".lastevent; kn $MAX_FRAMES; .dump /ma /o $DUMP; q"
 
 cat > "$CONFIG" <<EOF
+.lines -e
 sxi out
 sxi ld
 sxe -c "$ON_CRASH" av
@@ -128,37 +131,21 @@ REPO_ROOT=$(git rev-parse --show-toplevel)
 DUMP="$REPO_ROOT/logs/crash.dmp"
 PDB_DIR="$REPO_ROOT/Game/Intermediate/Game/Debug"
 
-run_cdb() {
-  cdbX64.exe -z "$DUMP" -y "$PDB_DIR;srv*" -c ".lines -e; .echo @@@; $1; q" < /dev/null 2>&1 \
-    | iconv -f CP932 -t UTF-8 | sed -n '/^@@@/,$p' | sed '1d; /^quit:/d; /NatVis script/d'
-}
-
-if [[ $# -gt 0 ]]; then
-  run_cdb "$1"
-  exit 0
-fi
-
-RECORD=$(run_cdb ".exr -1")
-echo "$RECORD"
-
-# 例外メッセージ（dx の書式指定子で文字コードを指定する）
-E='@$exr_param1'
-if [[ $RECORD == *"s3d::Error"* ]]; then
-  S="((s3d::Error*)$E)->m_what.m_string._Mypair._Myval2"
-  run_cdb "dx -r0 $S._Myres > 3 ? $S._Bx._Ptr : (char32_t*)$S._Bx._Buf,s32"
-elif [[ $RECORD == *"std::exception"* ]]; then
-  run_cdb "dx -r0 ((std::exception*)$E)->_Data._What,s8"
-fi
-
-run_cdb "kn"
+cdbX64.exe -z "$DUMP" -y "$PDB_DIR" -c ".lines -e; .echo @@@; $1; q" < /dev/null 2>&1 \
+  | iconv -f CP932 -t UTF-8 | tr -d '\r' \
+  | sed -n '/^@@@$/,$p' | sed '1d; /^quit:$/d; /NatVis script/d'
 ```
 
 テストプレイ用のskillに組み込んでダンプの確認方法をAIに教える。
 プレイ中もAIに仕様確認などがしたいので、バックグラウンドで起動させる。
 ```md:SKILL.md
 `run_in_background: true` を指定して `./tools/testplay.sh` を Bash で起動する。
-ダンプのパスが出力されたら `./tools/read-dump.sh` を使い、掘り下げたいときは引数にcdbコマンドを指定する。
-（例：`.frame <番号>; dv /t` で指定フレームのローカル変数）
+ダンプのパスとスタックが表示されたら例外の調査を行う。
+詳細の調査が必要な場合は `./tools/read-dump.sh <command>` を使用する。
+* `./tools/read-dump.sh '.frame <番号>; dv /t'`
+  * 指定したフレームの変数の一覧を取得
+* `./tools/read-dump.sh '.frame <番号>; dx -r2 <変数名>'`
+  * 指定したフレーム・変数の中身を確認
 ```
 
 ### AIに調査を投げる
@@ -184,7 +171,7 @@ run_cdb "kn"
 Optional<double> GetHp(const TOMLValue& toml) {
   double hp = toml[U"hp"].get<double>();
   if (hp <= 0) {
-    return None;
+    return none;
   }
   return hp;
 }
